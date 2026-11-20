@@ -27,9 +27,17 @@ import {
  *
  *   node wayback.js
  *   node wayback.js --output wayback_hashes.txt --limit 20
+ *   node wayback.js --retry-skipped
+ *   node wayback.js --retry-skipped --limit 20
  *
  * Sidecars: wayback_resume.json, wayback_skipped.txt.
  * Delete wayback_resume.json to start over.
+ *
+ * --retry-skipped reads wayback_skipped.txt, fetches those items again,
+ * and appends recovered hashes. The main resume cursor is not moved.
+ * Progress is wayback_retry.json. Keep that file until the cleanup
+ * finishes; deleting it early can duplicate hashes. Recovered rows are
+ * appended after the main list, so they are not in identifier order.
  */
 
 const SEARCH = 'https://archive.org/advancedsearch.php'
@@ -386,10 +394,236 @@ export const collectWaybackCdxHashes = async ({
   }
 }
 
+const skippedId = (line) => line.split('\t')[0].trim()
+
+const forEachSkipLine = (filePath, onLine) => {
+  if (!fs.existsSync(filePath)) return
+  const text = fs.readFileSync(filePath, 'utf8')
+  for (const line of text.split('\n')) {
+    if (line) onLine(line)
+  }
+}
+
+/** First field of each skip line, in order, with duplicates removed. */
+const loadSkippedIds = (filePath) => {
+  const ids = []
+  const seen = new Set()
+  forEachSkipLine(filePath, (line) => {
+    const id = skippedId(line)
+    if (!id || seen.has(id)) return
+    seen.add(id)
+    ids.push(id)
+  })
+  return ids
+}
+
+const writeLinesAtomic = (filePath, lines) => {
+  const tmp = `${filePath}.tmp`
+  fs.writeFileSync(tmp, lines.length === 0 ? '' : `${lines.join('\n')}\n`)
+  fs.renameSync(tmp, filePath)
+}
+
+const loadRetry = (filePath) => {
+  if (!fs.existsSync(filePath)) {
+    return { index: 0, recovered: 0, failed: 0, hashesWritten: 0, done: false }
+  }
+  return JSON.parse(fs.readFileSync(filePath, 'utf8'))
+}
+
+const retrySummary = (state, complete) => ({
+  attempted: state.index,
+  recovered: state.recovered,
+  stillFailed: state.failed,
+  hashesWritten: state.hashesWritten,
+  complete
+})
+
+/** Skip lines whose identifiers were not part of this cleanup snapshot. */
+const extraSkipLines = (skipPath, snapshotIds) => {
+  const known = new Set(snapshotIds)
+  const extras = []
+  const seen = new Set()
+  forEachSkipLine(skipPath, (line) => {
+    const id = skippedId(line)
+    if (!id || known.has(id) || seen.has(id)) return
+    seen.add(id)
+    extras.push(line)
+  })
+  return extras
+}
+
+/** Build the replacement skip file from failures so far plus later additions. */
+const stageNextSkip = (nextPath, remainingPath, extraLines) => {
+  const tmp = `${nextPath}.tmp`
+  const fd = fs.openSync(tmp, 'w')
+  try {
+    if (fs.existsSync(remainingPath)) {
+      const data = fs.readFileSync(remainingPath)
+      if (data.length) fs.writeSync(fd, data)
+    }
+    for (const line of extraLines) fs.writeSync(fd, `${line}\n`)
+  } finally {
+    fs.closeSync(fd)
+  }
+  fs.renameSync(tmp, nextPath)
+}
+
+const installNextSkip = (skipPath, nextPath) => {
+  const size = fs.statSync(nextPath).size
+  if (size === 0) {
+    fs.unlinkSync(nextPath)
+    if (fs.existsSync(skipPath)) fs.unlinkSync(skipPath)
+    return
+  }
+  fs.renameSync(nextPath, skipPath)
+}
+
+/**
+ * Swap the skip file for the staged replacement. `done` is saved before the
+ * swap so a crash retries the swap instead of fetching the same items again.
+ */
+const finishRetry = (paths, state, snapshotIds) => {
+  if (!state.done) {
+    const extras = extraSkipLines(paths.skip, snapshotIds)
+    if (extras.length) log('kept', extras.length, 'skip lines added during cleanup')
+    stageNextSkip(paths.next, paths.remaining, extras)
+    state.done = true
+    saveResume(paths.retry, state)
+  }
+  if (fs.existsSync(paths.next)) installNextSkip(paths.skip, paths.next)
+  if (fs.existsSync(paths.remaining)) fs.unlinkSync(paths.remaining)
+  if (fs.existsSync(paths.snapshot)) fs.unlinkSync(paths.snapshot)
+  if (fs.existsSync(paths.retry)) fs.unlinkSync(paths.retry)
+  return retrySummary(state, true)
+}
+
+const retryPathsFor = (outputPath) => {
+  const skip = sidecarPath(outputPath, 'skipped.txt')
+  return {
+    skip,
+    retry: sidecarPath(outputPath, 'retry.json'),
+    snapshot: sidecarPath(outputPath, 'retry_ids.txt'),
+    remaining: sidecarPath(outputPath, 'retry_failed.txt'),
+    next: `${skip}.next`
+  }
+}
+
+/**
+ * Re-fetch identifiers in the skip sidecar and append any CDX hashes.
+ * Does not read or write the main resume cursor.
+ */
+export const retrySkippedWaybackCdxHashes = async ({
+  outputPath = DEFAULT_OUTPUT,
+  limit = Infinity,
+  concurrency = CONCURRENCY,
+  fetchRows = null
+} = {}) => {
+  const paths = retryPathsFor(outputPath)
+  const inProgress = fs.existsSync(paths.retry)
+  const state = loadRetry(paths.retry)
+
+  if (state.done) return finishRetry(paths, state, [])
+
+  let ids
+  if (inProgress) {
+    if (!fs.existsSync(paths.snapshot)) {
+      throw new Error(
+        `missing ${paths.snapshot} for in-progress retry; ` +
+        `delete ${paths.retry} to start over (already appended hashes may be duplicated)`
+      )
+    }
+    ids = loadSkippedIds(paths.snapshot)
+  } else {
+    if (fs.existsSync(paths.snapshot) || fs.existsSync(paths.remaining) || fs.existsSync(paths.next)) {
+      throw new Error(
+        `found retry sidecars without ${paths.retry}; delete ${paths.snapshot}, ` +
+        `${paths.remaining}, and ${paths.next} to start over`
+      )
+    }
+    ids = loadSkippedIds(paths.skip)
+    if (ids.length === 0) {
+      log('no skipped identifiers:', paths.skip)
+      return { attempted: 0, recovered: 0, stillFailed: 0, hashesWritten: 0, complete: true }
+    }
+    writeLinesAtomic(paths.snapshot, ids)
+    saveResume(paths.retry, state)
+    const mainResumePath = resumePathFor(outputPath)
+    if (fs.existsSync(mainResumePath) && !loadResume(mainResumePath).done) {
+      log('note: main crawl is not marked done; identifiers appended to the skip file during this cleanup are kept')
+    }
+  }
+
+  if (state.index > ids.length) {
+    throw new Error(`retry index ${state.index} past ${ids.length} snapshot ids`)
+  }
+  if (state.index >= ids.length) return finishRetry(paths, state, ids)
+
+  log('retry skipped:', ids.length, 'identifiers')
+  if (state.index) log('resume at', state.index)
+  log('output:', outputPath)
+
+  const started = Date.now()
+  const stats = createMetaStats()
+  let runItems = 0
+  const end = limit === Infinity ? ids.length : Math.min(ids.length, state.index + limit)
+  const pending = ids.slice(state.index, end)
+  const loadRows = fetchRows || ((id) => withRetries(id, () => metadataRows(id, stats), {
+    retries: METADATA_RETRIES,
+    delayMs: RETRY_DELAY_MS,
+    isNonRetryable: (e) =>
+      /bad metadata\b/.test(e.message) ||
+      /status: (?:40[134]|410|451)\b/.test(e.message),
+    shouldLogRetry: (e) => !isTimeoutMessage(e.message)
+  }))
+
+  const commit = (id, rows, error) => {
+    if (error) {
+      if (!isTimeoutMessage(error.message)) logError('failed', id, error.message)
+      appendLine(paths.remaining, `${id}\t${error.message.replace(/[\t\r\n]+/g, ' ')}`)
+      state.failed++
+    } else {
+      for (const row of rows) appendHash(outputPath, row.path, row.sha1)
+      state.hashesWritten += rows.length
+      state.recovered++
+    }
+    state.index++
+    runItems++
+    saveResume(paths.retry, state)
+    if (runItems % LOG_EVERY === 0) {
+      log(
+        `retry: ${state.index}/${ids.length}, recovered ${state.recovered}, ` +
+        `still failed ${state.failed}, ${state.hashesWritten} hashes, ` +
+        `elapsed ${formatDuration(Date.now() - started)}`
+      )
+      if (stats.attempts > 0) log(`stats: ${formatMetaStats(stats)}`)
+    }
+  }
+
+  const results = pMapIterable(pending, async (id) => {
+    try {
+      const rows = await loadRows(id, stats)
+      return { id, rows }
+    } catch (e) {
+      return { id, rows: [], error: e }
+    }
+  }, { concurrency, backpressure: Infinity })
+  for await (const result of results) {
+    commit(result.id, result.rows, result.error)
+  }
+
+  if (stats.attempts > 0) log(`stats: ${formatMetaStats(stats)}`)
+  if (state.index < ids.length) {
+    log(`retry paused at ${state.index}/${ids.length}; run again to continue`)
+    return retrySummary(state, false)
+  }
+  return finishRetry(paths, state, ids)
+}
+
 const main = async () => {
   const args = minimist(process.argv.slice(2), {
     default: { output: DEFAULT_OUTPUT, 'page-size': PAGE_SIZE, concurrency: CONCURRENCY },
     alias: { o: 'output', n: 'limit' },
+    boolean: ['retry-skipped'],
     string: ['output']
   })
   const limit = args.limit == null ? Infinity : Number(args.limit)
@@ -406,6 +640,19 @@ const main = async () => {
   }
 
   const started = Date.now()
+  if (args['retry-skipped']) {
+    const result = await retrySkippedWaybackCdxHashes({
+      outputPath: args.output,
+      limit,
+      concurrency
+    })
+    log(
+      `done: retried ${result.attempted}, recovered ${result.recovered}, ` +
+      `still failed ${result.stillFailed}, ${result.hashesWritten} hashes, ` +
+      `complete ${result.complete}, elapsed ${formatDuration(Date.now() - started)}`
+    )
+    return
+  }
   const result = await collectWaybackCdxHashes({
     outputPath: args.output,
     limit,
