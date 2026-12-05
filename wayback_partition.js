@@ -4,6 +4,7 @@ import readline from 'node:readline'
 import { createHash } from 'node:crypto'
 import minimist from 'minimist'
 import esMain from 'es-main'
+import { stampPartitionDir } from './partition.js'
 
 /**
  * Partition wayback_hashes.txt into binary lookup files.
@@ -11,6 +12,7 @@ import esMain from 'es-main'
  * Keeps a row only when the path is {id}/{id}.cdx.gz. Each record is
  * SHA-256(id) || SHA-1(cdx.gz), 52 bytes, sorted by the SHA-256.
  * The file name is the first 4 hex digits of that SHA-256, uppercase.
+ * Each partition file is then calendar-stamped, writing <prefix>.ots.
  * The input is opened read-only.
  *
  *   node wayback_partition.js
@@ -61,7 +63,7 @@ const run = async () => {
 
   fs.mkdirSync(outDir, { recursive: true })
   for (const name of fs.readdirSync(outDir)) {
-    if (new RegExp(`^[0-9A-F]{${PREFIX_HEX}}$`).test(name)) {
+    if (new RegExp(`^[0-9A-F]{${PREFIX_HEX}}(\\.ots)?$`).test(name)) {
       fs.unlinkSync(path.join(outDir, name))
     }
   }
@@ -111,6 +113,8 @@ const run = async () => {
   const files = fs.readdirSync(outDir).filter((name) => /^[0-9A-F]{4}$/.test(name))
   for (const name of files) sortPartition(path.join(outDir, name))
   console.log('kept', kept, 'skipped', skipped, 'files', files.length, 'dir', outDir)
+  console.log('stamping…')
+  console.log('stamped', await stampPartitionDir(outDir))
 }
 
 if (esMain(import.meta)) {
