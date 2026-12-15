@@ -166,7 +166,9 @@ const run = async () => {
   const resumePath = sidecarPath(outputPath, 'resume.json')
   const exportPath = sidecarPath(outputPath, 'export.txt')
   const limit = args.limit === undefined ? Infinity : Number(args.limit)
-  if (!Number.isInteger(limit) || limit < 1) throw new Error('--limit must be a positive integer')
+  if (args.limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+    throw new Error('--limit must be a positive integer')
+  }
 
   if (args.fresh) {
     for (const file of [outputPath, resumePath, `${resumePath}.tmp`, exportPath]) {
