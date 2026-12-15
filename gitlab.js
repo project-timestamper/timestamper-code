@@ -4,6 +4,7 @@ import esMain from 'es-main'
 import {
   USER_AGENT,
   appendHash,
+  appendLine,
   formatDuration,
   log,
   sidecarPath,
@@ -14,23 +15,50 @@ import {
 /**
  * As-of-D default-branch commit ids for every public GitLab.com project.
  *
- * List: GET /projects?visibility=public&order_by=id&sort=asc&pagination=keyset
- *   Follow id_after. Offset pagination stops at 50,000 projects.
- *   Skip a project created after D, or one with no default branch.
- * SHA: GET /projects/:id/repository/commits?ref_name=<default>&until=D&per_page=1
+ * One GraphQL page returns 100 projects and the live default-branch tip:
+ *   projects(visibilityLevel: public, first: 100, sort: "id_asc") {
+ *     nodes { id webUrl createdAt lastActivityAt
+ *       repository { rootRef lastCommit { sha committedDate } } }
+ *   }
  *
- *   node gitlab.js --until 2026-12-01T00:00:00Z
+ * Keep the tip when createdAt <= D, committedDate <= D, and lastActivityAt <= D.
+ * commits?until=D filters on the committer date. lastActivityAt is GitLab's
+ * server clock, so a backdated commit still shows up as activity after D.
+ * Projects created after D, and repositories with no commits, are skipped.
+ * Anything else is appended to gitlab_after.txt as:
+ *   web_url \t id \t default_branch
+ * for a later per-repo commits?until=D lookup.
+ *
+ *   node gitlab.js
  *   GITLAB_TOKEN=… node gitlab.js --until 2026-12-01T00:00:00Z --limit 20
  *
  * Rows: https://gitlab.com/<path> \t sha
- * Sidecars: gitlab_until.txt (D), gitlab_resume.json (idAfter).
- * Unauthenticated rate limit is 500 requests per minute. A token raises it.
+ * Sidecars: gitlab_until.txt (D), gitlab_resume.json (endCursor, idAfter),
+ * gitlab_after.txt (tips that may be newer than D).
+ * An idAfter-only resume from the REST crawler is read as a GraphQL cursor.
+ *
+ * Unauthenticated GraphQL is 240 requests per hour (4 per minute). A personal
+ * access token uses the Free allowance of 5,000 per hour, burst 100 per minute.
  */
 
-const API = 'https://gitlab.com/api/v4/projects'
+const GRAPHQL = 'https://gitlab.com/api/graphql'
 const DEFAULT_OUTPUT = 'gitlab_hashes.txt'
-const PER_PAGE = 100
 const SHA_RE = /^[0-9a-f]{40}$/
+const PROJECTS_QUERY = `query ($after: String) {
+  projects(visibilityLevel: public, first: 100, sort: "id_asc", after: $after) {
+    nodes {
+      id
+      webUrl
+      createdAt
+      lastActivityAt
+      repository {
+        rootRef
+        lastCommit { sha committedDate }
+      }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}`
 
 const canonicalUntil = (value) => {
   const ms = Date.parse(value)
@@ -53,33 +81,53 @@ const resolveUntil = (outputPath, requested) => {
 
 const resumePathFor = (outputPath) => sidecarPath(outputPath, 'resume.json')
 
+const cursorForId = (id) =>
+  Buffer.from(JSON.stringify({ id: String(id) })).toString('base64')
+
 const loadResume = (outputPath) => {
   const resumePath = resumePathFor(outputPath)
-  if (!fs.existsSync(resumePath)) return { idAfter: 0 }
+  if (!fs.existsSync(resumePath)) return { endCursor: null, idAfter: 0 }
   try {
     const saved = JSON.parse(fs.readFileSync(resumePath, 'utf8'))
     const idAfter = Number(saved.idAfter)
-    return { idAfter: Number.isInteger(idAfter) && idAfter > 0 ? idAfter : 0 }
+    const id = Number.isInteger(idAfter) && idAfter > 0 ? idAfter : 0
+    // A saved endCursor key, including null, means this crawler wrote the file.
+    // An idAfter-only file is the previous REST crawler; that id is a keyset cursor.
+    const endCursor = Object.prototype.hasOwnProperty.call(saved, 'endCursor')
+      ? (typeof saved.endCursor === 'string' && saved.endCursor ? saved.endCursor : null)
+      : (id > 0 ? cursorForId(id) : null)
+    return { endCursor, idAfter: id }
   } catch {
-    return { idAfter: 0 }
+    return { endCursor: null, idAfter: 0 }
   }
 }
 
-const saveResume = (outputPath, idAfter) => {
-  fs.writeFileSync(resumePathFor(outputPath), `${JSON.stringify({ idAfter })}\n`)
+const saveResume = (outputPath, resume) => {
+  const body = { idAfter: resume.idAfter, endCursor: resume.endCursor }
+  fs.writeFileSync(resumePathFor(outputPath), `${JSON.stringify(body)}\n`)
+}
+
+const projectIdOf = (gid) => {
+  const match = /^gid:\/\/gitlab\/Project\/(\d+)$/.exec(String(gid))
+  return match ? Number(match[1]) : 0
 }
 
 const headersFor = (token) => {
-  const headers = { 'User-Agent': USER_AGENT }
+  const headers = {
+    'User-Agent': USER_AGENT,
+    'Content-Type': 'application/json'
+  }
   if (token) headers['PRIVATE-TOKEN'] = token
   return headers
 }
 
 const rateLimitFrom = (res) => {
+  const limit = Number(res.headers.get('ratelimit-limit'))
   const remaining = Number(res.headers.get('ratelimit-remaining'))
   const resetMs = Number(res.headers.get('ratelimit-reset')) * 1000
   const retryAfter = Number(res.headers.get('retry-after'))
   return {
+    limit: Number.isFinite(limit) ? limit : NaN,
     remaining: Number.isFinite(remaining) ? remaining : NaN,
     resetMs: Number.isFinite(resetMs) ? resetMs : NaN,
     retryAfterMs: retryAfter > 0 ? retryAfter * 1000 : 0
@@ -94,58 +142,75 @@ const retryWaitMs = (rate) => {
   return 60000
 }
 
-const pace = async (rate) => {
+// Limit is the per-minute slice. Remaining can be the hourly budget, which is
+// larger than that slice; spacing by remaining/timeLeft then bursts past it.
+const pace = async (token, rate) => {
   const timeLeft = rate.resetMs - Date.now()
-  let waitMs = 0
-  if (rate.remaining === 0 && timeLeft > 0) waitMs = timeLeft + 250
-  else if (rate.remaining > 0 && timeLeft > 0) waitMs = timeLeft / rate.remaining
+  let waitMs = token ? 750 : 15000
+  if (Number.isFinite(rate.limit) && rate.limit > 0) {
+    waitMs = Math.max(waitMs, Math.ceil(60000 / rate.limit))
+  }
+  if (rate.remaining === 0 && timeLeft > 0) {
+    waitMs = Math.max(waitMs, timeLeft + 250)
+  } else if (
+    rate.remaining > 0 &&
+    Number.isFinite(rate.limit) &&
+    rate.remaining <= rate.limit &&
+    timeLeft > 0
+  ) {
+    waitMs = Math.max(waitMs, Math.ceil(timeLeft / rate.remaining))
+  }
   if (waitMs >= 50) await sleep(waitMs)
 }
 
-const gitlabGet = async (token, url) =>
-  withRetries(`GET ${url}`, async () => {
-    const res = await fetch(url, { headers: headersFor(token) })
+const listPage = async (token, after) =>
+  withRetries(`POST ${GRAPHQL}`, async () => {
+    const res = await fetch(GRAPHQL, {
+      method: 'POST',
+      headers: headersFor(token),
+      body: JSON.stringify({
+        query: PROJECTS_QUERY,
+        variables: { after }
+      })
+    })
     const rate = rateLimitFrom(res)
     if (res.status === 429) {
       const err = new Error(`gitlab ${res.status}`)
       err.retryAfterMs = retryWaitMs(rate)
       throw err
     }
-    if (res.status === 404 || res.status === 403) {
-      await pace(rate)
-      return { json: null, status: res.status, rate }
+    if (!res.ok) throw new Error(`status: ${res.status} ${GRAPHQL}`)
+    const body = await res.json()
+    if (body.errors?.length) {
+      throw new Error(`gitlab graphql: ${body.errors.map((e) => e.message).join('; ')}`)
     }
-    if (!res.ok) throw new Error(`status: ${res.status} ${url}`)
-    const json = await res.json()
-    await pace(rate)
-    return { json, status: res.status, rate }
+    const projects = body.data?.projects
+    if (!projects || !Array.isArray(projects.nodes)) {
+      throw new Error('gitlab project list was not a connection')
+    }
+    return { projects, rate }
   })
 
-const listPage = async (token, idAfter) => {
-  const url = new URL(API)
-  url.searchParams.set('visibility', 'public')
-  url.searchParams.set('order_by', 'id')
-  url.searchParams.set('sort', 'asc')
-  url.searchParams.set('pagination', 'keyset')
-  url.searchParams.set('simple', 'true')
-  url.searchParams.set('per_page', String(PER_PAGE))
-  if (idAfter > 0) url.searchParams.set('id_after', String(idAfter))
-  const { json } = await gitlabGet(token, url)
-  if (!Array.isArray(json)) throw new Error('gitlab project list was not an array')
-  return json
-}
-
-const asOfDSha = async (token, projectId, branch, until) => {
-  const url = new URL(`${API}/${projectId}/repository/commits`)
-  url.searchParams.set('ref_name', branch)
-  url.searchParams.set('until', until)
-  url.searchParams.set('per_page', '1')
-  const { json, status } = await gitlabGet(token, url)
-  if (status === 404 || status === 403) return null
-  if (!Array.isArray(json) || !json[0]?.id) return null
-  const sha = String(json[0].id).toLowerCase()
-  if (!SHA_RE.test(sha)) return null
-  return sha
+const classify = (project, untilMs) => {
+  const id = projectIdOf(project.id)
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new Error(`bad gitlab project id: ${project.id}`)
+  }
+  const webUrl = project.webUrl
+  const createdMs = Date.parse(project.createdAt)
+  const commit = project.repository?.lastCommit
+  if (!webUrl || /[\t\r\n]/.test(webUrl)) return { id, action: 'skip' }
+  if (!Number.isFinite(createdMs) || createdMs > untilMs) return { id, action: 'skip' }
+  if (!commit) return { id, action: 'skip' }
+  const sha = String(commit.sha || '').toLowerCase()
+  const committedMs = Date.parse(commit.committedDate)
+  const activityMs = Date.parse(project.lastActivityAt)
+  const branch = project.repository?.rootRef || ''
+  const safeBranch = branch && !/[\t\r\n]/.test(branch) ? branch : ''
+  const atCutoff = Number.isFinite(committedMs) && committedMs <= untilMs &&
+    Number.isFinite(activityMs) && activityMs <= untilMs
+  if (atCutoff && SHA_RE.test(sha)) return { id, action: 'keep', webUrl, sha }
+  return { id, action: 'defer', webUrl, branch: safeBranch }
 }
 
 const run = async (argv = process.argv.slice(2)) => {
@@ -160,48 +225,60 @@ const run = async (argv = process.argv.slice(2)) => {
   }
 
   const outputPath = args.output
+  const afterPath = sidecarPath(outputPath, 'after.txt')
   const until = resolveUntil(outputPath, args.until)
   const untilMs = Date.parse(until)
-  let { idAfter } = loadResume(outputPath)
+  let resume = loadResume(outputPath)
   const token = process.env.GITLAB_TOKEN || ''
   const started = Date.now()
   let kept = 0
+  let deferred = 0
   let scanned = 0
+  let rate = null
 
-  log('until', until, 'idAfter', idAfter, 'token', token ? 'yes' : 'no', outputPath)
+  log('until', until, 'idAfter', resume.idAfter, 'token', token ? 'yes' : 'no', outputPath)
+  log('after', afterPath)
 
   while (kept < limit) {
-    const projects = await listPage(token, idAfter)
+    if (rate) await pace(token, rate)
+    const page = await listPage(token, resume.endCursor)
+    rate = page.rate
+    const projects = page.projects.nodes
     if (projects.length === 0) break
-    log('page', 'idAfter', idAfter, 'size', projects.length)
+    let pageKept = 0
+    let pageDefer = 0
     for (const project of projects) {
       if (kept >= limit) break
-      const id = Number(project.id)
-      const webUrl = project.web_url
-      const branch = project.default_branch
-      const createdMs = Date.parse(project.created_at)
+      const row = classify(project, untilMs)
+      if (row.id <= resume.idAfter) continue
       scanned++
-      idAfter = Number.isInteger(id) ? id : idAfter
-      if (!webUrl || /[\t\r\n]/.test(webUrl)) {
-        saveResume(outputPath, idAfter)
-        continue
-      }
-      if (!branch || !Number.isFinite(createdMs) || createdMs > untilMs) {
-        saveResume(outputPath, idAfter)
-        continue
-      }
-      const sha = await asOfDSha(token, id, branch, until)
-      if (sha) {
-        appendHash(outputPath, webUrl, sha)
+      resume = { ...resume, idAfter: row.id }
+      if (row.action === 'keep') {
+        appendHash(outputPath, row.webUrl, row.sha)
         kept++
-        log(webUrl, sha)
+        pageKept++
+        log(row.webUrl, row.sha)
+      } else if (row.action === 'defer') {
+        appendLine(afterPath, `${row.webUrl}\t${row.id}\t${row.branch}`)
+        deferred++
+        pageDefer++
+        log('defer', row.webUrl)
       }
-      saveResume(outputPath, idAfter)
+      saveResume(outputPath, resume)
     }
-    if (projects.length < PER_PAGE) break
+    log('page', 'idAfter', resume.idAfter, 'size', projects.length, 'kept', pageKept, 'defer', pageDefer,
+      'limit', rate.limit, 'remaining', rate.remaining)
+    if (kept >= limit) break
+    if (!page.projects.pageInfo?.hasNextPage) break
+    const endCursor = page.projects.pageInfo.endCursor
+    if (!endCursor || endCursor === resume.endCursor) {
+      throw new Error('gitlab cursor did not advance')
+    }
+    resume = { ...resume, endCursor }
+    saveResume(outputPath, resume)
   }
 
-  log(`done: kept ${kept}, scanned ${scanned}, elapsed ${formatDuration(Date.now() - started)}`)
+  log(`done: kept ${kept}, deferred ${deferred}, scanned ${scanned}, elapsed ${formatDuration(Date.now() - started)}`)
 }
 
 if (esMain(import.meta)) {
