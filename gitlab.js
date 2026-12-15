@@ -44,6 +44,12 @@ import {
 const GRAPHQL = 'https://gitlab.com/api/graphql'
 const DEFAULT_OUTPUT = 'gitlab_hashes.txt'
 const SHA_RE = /^[0-9a-f]{40}$/
+const PROGRESS_MS = 60_000
+const NEWEST_QUERY = `query {
+  projects(visibilityLevel: public, first: 1, sort: "id_desc") {
+    nodes { id }
+  }
+}`
 const PROJECTS_QUERY = `query ($after: String) {
   projects(visibilityLevel: public, first: 100, sort: "id_asc", after: $after) {
     nodes {
@@ -163,15 +169,12 @@ const pace = async (token, rate) => {
   if (waitMs >= 50) await sleep(waitMs)
 }
 
-const listPage = async (token, after) =>
+const graphql = async (token, query, variables) =>
   withRetries(`POST ${GRAPHQL}`, async () => {
     const res = await fetch(GRAPHQL, {
       method: 'POST',
       headers: headersFor(token),
-      body: JSON.stringify({
-        query: PROJECTS_QUERY,
-        variables: { after }
-      })
+      body: JSON.stringify({ query, variables })
     })
     const rate = rateLimitFrom(res)
     if (res.status === 429) {
@@ -184,12 +187,34 @@ const listPage = async (token, after) =>
     if (body.errors?.length) {
       throw new Error(`gitlab graphql: ${body.errors.map((e) => e.message).join('; ')}`)
     }
-    const projects = body.data?.projects
-    if (!projects || !Array.isArray(projects.nodes)) {
-      throw new Error('gitlab project list was not a connection')
-    }
-    return { projects, rate }
+    return { data: body.data, rate }
   })
+
+const listPage = async (token, after) => {
+  const { data, rate } = await graphql(token, PROJECTS_QUERY, { after })
+  const projects = data?.projects
+  if (!projects || !Array.isArray(projects.nodes)) {
+    throw new Error('gitlab project list was not a connection')
+  }
+  return { projects, rate }
+}
+
+const newestPublicId = async (token) => {
+  const { data, rate } = await graphql(token, NEWEST_QUERY, {})
+  const id = projectIdOf(data?.projects?.nodes?.[0]?.id)
+  if (!id) throw new Error('gitlab newest project id missing')
+  return { id, rate }
+}
+
+const formatSpan = (ms) => {
+  const totalSec = Math.max(0, Math.round(ms / 1000))
+  const days = Math.floor(totalSec / 86400)
+  if (days >= 2) return `${days}d ${Math.floor((totalSec % 86400) / 3600)}h`
+  return formatDuration(ms)
+}
+
+const hourlyCount = (count, elapsedMs) =>
+  elapsedMs > 0 ? Math.round(count * 3_600_000 / elapsedMs) : 0
 
 const classify = (project, untilMs) => {
   const id = projectIdOf(project.id)
@@ -231,13 +256,42 @@ const run = async (argv = process.argv.slice(2)) => {
   let resume = loadResume(outputPath)
   const token = process.env.GITLAB_TOKEN || ''
   const started = Date.now()
+  const idStart = resume.idAfter
   let kept = 0
   let deferred = 0
   let scanned = 0
   let rate = null
+  let lastProgressAt = started
+  let progressLogged = false
+  let maxId = 0
+  try {
+    const newest = await newestPublicId(token)
+    maxId = newest.id
+    rate = newest.rate
+  } catch (err) {
+    log('maxId', 'unavailable', err.message)
+  }
 
-  log('until', until, 'idAfter', resume.idAfter, 'token', token ? 'yes' : 'no', outputPath)
+  log('until', until, 'idAfter', resume.idAfter, 'maxId', maxId, 'token', token ? 'yes' : 'no', outputPath)
   log('after', afterPath)
+
+  const logProgress = (force) => {
+    const now = Date.now()
+    if (!force && now - lastProgressAt < PROGRESS_MS) return
+    if (scanned === 0) return
+    lastProgressAt = now
+    progressLogged = true
+    const elapsedMs = now - started
+    const doneIds = resume.idAfter - idStart
+    const leftIds = maxId - resume.idAfter
+    const etaMs = doneIds > 0 && leftIds > 0 ? elapsedMs * leftIds / doneIds : null
+    log('progress',
+      'elapsed', formatSpan(elapsedMs),
+      'eta', etaMs == null ? 'unknown' : formatSpan(etaMs),
+      'pace', `${hourlyCount(scanned, elapsedMs)}/h`,
+      'scanned', scanned, 'kept', kept, 'deferred', deferred,
+      'idAfter', resume.idAfter)
+  }
 
   while (kept < limit) {
     if (rate) await pace(token, rate)
@@ -265,9 +319,11 @@ const run = async (argv = process.argv.slice(2)) => {
         log('defer', row.webUrl)
       }
       saveResume(outputPath, resume)
+      logProgress(false)
     }
     log('page', 'idAfter', resume.idAfter, 'size', projects.length, 'kept', pageKept, 'defer', pageDefer,
       'limit', rate.limit, 'remaining', rate.remaining)
+    logProgress(!progressLogged)
     if (kept >= limit) break
     if (!page.projects.pageInfo?.hasNextPage) break
     const endCursor = page.projects.pageInfo.endCursor
@@ -278,7 +334,8 @@ const run = async (argv = process.argv.slice(2)) => {
     saveResume(outputPath, resume)
   }
 
-  log(`done: kept ${kept}, deferred ${deferred}, scanned ${scanned}, elapsed ${formatDuration(Date.now() - started)}`)
+  logProgress(Date.now() - lastProgressAt >= 1000)
+  log(`done: kept ${kept}, deferred ${deferred}, scanned ${scanned}`)
 }
 
 if (esMain(import.meta)) {
