@@ -3,11 +3,12 @@ import path from 'node:path'
 import readline from 'node:readline'
 import minimist from 'minimist'
 import esMain from 'es-main'
-import { stampPartitionDir } from './partition.js'
+import { canonicalizePartitionDir, stampPartitionDir } from './partition.js'
 
 /**
  * Stream TSV column `n` into ../timestamper/docs/<name>, partitioned by hex
- * prefix length `s`, then stamp. Avoids loading the full hash list in memory.
+ * prefix length `s`. Each partition is then uniqued, sorted, and stamped.
+ * Avoids loading the full hash list in memory.
  *
  *   node partition-column.js hashes.txt -n 2 -s 4 -c annas_literature_hashes
  */
@@ -40,6 +41,7 @@ const run = async () => {
   const pending = new Map() // prefix -> Buffer[]
   let pendingBytes = 0
   let kept = 0
+  let recordBytes = 0
 
   const flush = () => {
     for (const [prefix, chunks] of pending) {
@@ -61,6 +63,8 @@ const run = async () => {
     }
     const prefix = hash.slice(0, prefixLength).toUpperCase()
     const bytes = Buffer.from(hash, 'hex')
+    if (!recordBytes) recordBytes = bytes.length
+    else if (bytes.length !== recordBytes) throw new Error(`mixed hash length at ${hash}`)
     if (!pending.has(prefix)) pending.set(prefix, [])
     pending.get(prefix).push(bytes)
     pendingBytes += bytes.length
@@ -70,7 +74,8 @@ const run = async () => {
   }
   flush()
 
-  console.log('wrote', kept, 'hashes; stamping…')
+  const unique = recordBytes > 0 ? canonicalizePartitionDir(outDir, recordBytes) : 0
+  console.log('wrote', kept, 'unique', unique, '; stamping…')
   console.log('stamped', await stampPartitionDir(outDir))
 }
 

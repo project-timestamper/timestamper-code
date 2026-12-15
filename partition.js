@@ -21,6 +21,23 @@ export const listPartitionFiles = (dir) =>
     .filter((name) => /^[0-9A-Fa-f]+$/.test(name))
     .sort()
 
+/** Unique and sort fixed-size digest records. Duplicates share a prefix. */
+const canonicalizePartitionFile = (file, recordBytes) => {
+  const data = fs.readFileSync(file)
+  if (data.length % recordBytes !== 0) throw new Error(`bad record length in ${file}`)
+  const records = []
+  for (let i = 0; i < data.length; i += recordBytes) records.push(data.subarray(i, i + recordBytes))
+  records.sort(Buffer.compare)
+  const unique = records.filter((record, i) => i === 0 || !record.equals(records[i - 1]))
+  fs.writeFileSync(file, Buffer.concat(unique))
+  return unique.length
+}
+
+/** Unique and sort every partition file in `dir`. Returns the digest count. */
+export const canonicalizePartitionDir = (dir, recordBytes) =>
+  listPartitionFiles(dir)
+    .reduce((kept, name) => kept + canonicalizePartitionFile(path.join(dir, name), recordBytes), 0)
+
 /**
  * SHA-256 each partition file in `dir`, calendar-stamp, and write `<prefix>.ots`.
  * Partition data files must already exist on disk.
@@ -46,7 +63,8 @@ export const stampPartitionDir = async (dir) => {
 
 export const writePartitions = (dir, partitionMap) => {
   for (const [prefix, items] of Object.entries(partitionMap)) {
-    const data = Buffer.from(items.join(''), 'hex')
+    const unique = [...new Set(items.map((hash) => String(hash).trim().toLowerCase()))].sort()
+    const data = Buffer.from(unique.join(''), 'hex')
     fs.writeFileSync(path.join(dir, prefix), data)
   }
 }
