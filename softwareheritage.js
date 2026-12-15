@@ -1,9 +1,10 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { spawn, execFileSync } from 'node:child_process'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import { asyncBufferFromFile, parquetRead } from 'hyparquet'
+import { compressors } from 'hyparquet-compressors'
 import minimist from 'minimist'
 import esMain from 'es-main'
 import { USER_AGENT, log, sidecarPath } from './util.js'
@@ -11,18 +12,17 @@ import { USER_AGENT, log, sidecarPath } from './util.js'
 /**
  * Snapshot ids from the Software Heritage graph dump, as a hash list.
  *
- * The snapshot table is the root-digest list. The latest full export publishes
- * it as Parquet (older exports use ORC), about 8 GB and 128 files:
- *   s3://softwareheritage/graph/<date>/{parquet,orc}/snapshot/
+ * The snapshot table is the root-digest list. Each full export is the whole
+ * archive at that date, so the latest Parquet export is the complete set.
+ * Older exports were ORC and are earlier copies of a smaller archive.
+ * The snapshot table is about 8 GB and 128 files:
+ *   s3://softwareheritage/graph/<date>/parquet/snapshot/
  * The rest of the export is tens of terabytes and is not read.
  *
  * Output is one snapshot id per line. The SWHID is `swh:1:snp:` plus that id.
  *
  * Partition and stamp with column 0, prefix length 4:
  *   node partition-column.js software_heritage_hashes.txt -n 0 -s 4 -c software_heritage
- *
- * Requires Python 3 with pyarrow:
- *   python3 -m pip install pyarrow
  *
  *   node softwareheritage.js
  *   node softwareheritage.js --date 2026-11-12 --output software_heritage_hashes.txt
@@ -32,60 +32,6 @@ import { USER_AGENT, log, sidecarPath } from './util.js'
 const S3_ORIGIN = 'https://softwareheritage.s3.amazonaws.com'
 const DEFAULT_OUTPUT = 'software_heritage_hashes.txt'
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
-
-const EXTRACT_PY = `
-import sys
-path, dest = sys.argv[1], sys.argv[2]
-out = open(dest, "ab")
-chunk = bytearray()
-
-def emit(value):
-    global chunk
-    if len(value) != 40:
-        raise SystemExit("bad snapshot id length: %r" % (value,))
-    line = value.encode() + b"\\n"
-    chunk += line
-    if len(chunk) >= 1 << 20:
-        out.write(chunk)
-        chunk.clear()
-
-if path.endswith(".parquet"):
-    import pyarrow.parquet as pq
-    src = pq.ParquetFile(path)
-    groups = range(src.num_row_groups)
-    def column(i):
-        return src.read_row_group(i, columns=["id"]).column("id")
-elif path.endswith(".orc"):
-    import pyarrow.orc as orc
-    src = orc.ORCFile(path)
-    groups = range(src.nstripes)
-    def column(i):
-        return src.read_stripe(i).column("id")
-else:
-    raise SystemExit("unsupported dump file: %s" % (path,))
-
-count = 0
-for i in groups:
-    for value in column(i).to_pylist():
-        emit(value)
-        count += 1
-if chunk:
-    out.write(chunk)
-out.close()
-sys.stdout.write(str(count))
-`
-
-const pythonBin = () => process.env.PYTHON || 'python3'
-
-const ensurePyarrow = (python) => {
-  try {
-    execFileSync(python, ['-c', 'import pyarrow.parquet'], { stdio: 'ignore' })
-  } catch {
-    throw new Error(
-      `${python} cannot import pyarrow. Install it with: ${python} -m pip install pyarrow`
-    )
-  }
-}
 
 const fetchText = async (url) => {
   const response = await fetch(url, { headers: { 'User-Agent': USER_AGENT } })
@@ -133,24 +79,19 @@ const latestFullDataset = async (requestedDate) => {
     if (!body) continue
     const meta = JSON.parse(body)
     const formats = meta.formats || []
-    if (meta.flavor !== 'full') continue
-    if (!formats.includes('parquet') && !formats.includes('orc')) continue
+    if (meta.flavor !== 'full' || !formats.includes('parquet')) continue
     return date
   }
   throw new Error('no full Software Heritage graph export found')
 }
 
 const snapshotObjects = async (date) => {
-  for (const format of ['parquet', 'orc']) {
-    const prefix = `graph/${date}/${format}/snapshot/`
-    const { objects } = await listS3(prefix)
-    const files = objects.filter((item) => item.key.endsWith(`.${format}`))
-    if (files.length > 0) {
-      files.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-      return { format, prefix, files }
-    }
-  }
-  return null
+  const prefix = `graph/${date}/parquet/snapshot/`
+  const { objects } = await listS3(prefix)
+  const files = objects.filter((item) => item.key.endsWith('.parquet'))
+  files.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+  if (files.length === 0) return null
+  return { format: 'parquet', prefix, files }
 }
 
 const download = async (key, dest) => {
@@ -168,29 +109,32 @@ const download = async (key, dest) => {
   return received
 }
 
-/** Append one snapshot id per line for one dump file. Returns the row count. */
-const appendDump = (python, dumpPath, outputPath) => new Promise((resolve, reject) => {
-  const child = spawn(python, ['-c', EXTRACT_PY, dumpPath, outputPath], {
-    stdio: ['ignore', 'pipe', 'inherit']
-  })
-  const out = []
-  let failed = false
-  child.on('error', (err) => {
-    failed = true
-    reject(err)
-  })
-  child.stdout.on('data', (chunk) => out.push(chunk))
-  child.on('close', (code) => {
-    if (failed) return
-    if (code !== 0) {
-      reject(new Error(`pyarrow exited ${code} for ${dumpPath}`))
-      return
+/** Append one snapshot id per line for one Parquet file. Returns the row count. */
+const appendDump = async (dumpPath, outputPath) => {
+  const file = await asyncBufferFromFile(dumpPath)
+  let pending = ''
+  let count = 0
+  const flush = () => {
+    if (!pending) return
+    fs.appendFileSync(outputPath, pending)
+    pending = ''
+  }
+  await parquetRead({
+    file,
+    columns: ['id'],
+    compressors,
+    onChunk ({ columnData }) {
+      for (const id of columnData) {
+        if (typeof id !== 'string' || id.length !== 40) throw new Error(`bad snapshot id: ${id}`)
+        pending += `${id}\n`
+        count++
+      }
+      if (pending.length >= (1 << 20)) flush()
     }
-    const count = Number(Buffer.concat(out).toString())
-    if (!Number.isInteger(count)) reject(new Error(`bad row count from ${dumpPath}`))
-    else resolve(count)
   })
-})
+  flush()
+  return count
+}
 
 const loadResume = (file, date) => {
   if (!fs.existsSync(file)) return { done: new Set(), lines: 0 }
@@ -214,8 +158,6 @@ const run = async () => {
     alias: { o: 'output' },
     default: { output: DEFAULT_OUTPUT }
   })
-  const python = pythonBin()
-  ensurePyarrow(python)
   const date = await latestFullDataset(args.date || '')
   const dump = await snapshotObjects(date)
   if (!dump) throw new Error(`no snapshot table in graph/${date}`)
@@ -257,7 +199,7 @@ const run = async () => {
       log('download', `${index}/${pending.length}`, item.key)
       try {
         await download(item.key, dest)
-        const count = await appendDump(python, dest, outputPath)
+        const count = await appendDump(dest, outputPath)
         lines += count
         done.add(item.key)
         saveResume(resumePath, date, done, lines)
